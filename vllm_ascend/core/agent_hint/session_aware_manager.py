@@ -534,9 +534,7 @@ class SessionAwareManager:
 
         # TTL 清理在 SAM 内部做（SAM 负责 TTL）。session-evict 与 range-evict
         # 均清理该 session 的 hash 维度 TTL 记录（block_id=-1 语义，
-        # 见设计 §4.4 TODO 说明：按整条 session 粒度清理）。
-        # 仅在该 session 确实注册过 TTL 时才 remove，避免无谓 warning 噪音。
-        if (-1, session_id) in self._ttl_manager._entries:
+        if (0, session_id) in self._ttl_manager._entries:
             self._ttl_manager.remove(block_id=-1, session_id=session_id)
         else:
             logger.debug(
