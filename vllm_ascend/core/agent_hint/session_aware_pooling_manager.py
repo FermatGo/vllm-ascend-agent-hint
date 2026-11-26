@@ -9,7 +9,7 @@ import os
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import logger
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.request import Request
 
@@ -31,6 +31,7 @@ class SPMConfig:
     enable_prefetch: bool = True  # 是否启用主动预取
     prefetch_max_queue_size: int = 16  # 预取队列最大长度
     prefetch_block_reserve: int = 8  # 为预取保留的空闲 block 数量
+    prefetch_chunk_size: int = 2048  # 预取降级时的粒度（token 数），向下按此单位截断
 
 
 @dataclass
@@ -329,6 +330,124 @@ class SessionAwarePoolingManager(SessionEventListener):
     ):
         pass
 
+    def _query_local_hit(
+            self,
+            prefetch_req: "PrefetchRequest"
+    ) -> tuple[KVCacheBlocks, int, list[BlockHash]]:
+        """查本地 HBM 命中，返回 (local_blocks, local_computed_tokens, local_hit_block_hashes)。"""
+        hash_block_size = self.block_size
+        local_hit_req = self._build_prefetch_req(
+            prefetch_req, prefetch_req.token_len + 1, prefetch_req.block_hashes)
+        local_blocks, local_computed_tokens, _ = self.kv_cache_manager.get_computed_blocks(local_hit_req)
+
+        local_hit_block_hashes = []
+        if local_computed_tokens > 0:
+            local_hit_block_hashes = prefetch_req.block_hashes[
+                :int(local_computed_tokens / hash_block_size)]
+        logger.info(
+            f"prefetch req: local hit tokens num {local_computed_tokens} "
+            f"of total {prefetch_req.token_len}"
+        )
+        return local_blocks, local_computed_tokens, local_hit_block_hashes
+
+    def _query_remote_hit(
+            self,
+            prefetch_req: "PrefetchRequest",
+            local_computed_tokens: int
+    ) -> tuple[int, list[BlockHash]]:
+        """查远端命中（扣除本地已命中部分），返回 (external_tokens, external_block_hashes)。"""
+        hash_block_size = self.block_size
+        if local_computed_tokens == prefetch_req.token_len:
+            return 0, []
+        matched_tokens = self._lookup_remote_cache(
+            block_hashes=prefetch_req.block_hashes,
+            token_len=hash_block_size * len(prefetch_req.block_hashes),
+        )
+        if matched_tokens <= local_computed_tokens:
+            return 0, []
+        ext_tokens = matched_tokens - local_computed_tokens
+        local_block_num = int(local_computed_tokens / hash_block_size)
+        ext_block_num = int(matched_tokens / hash_block_size)
+        ext_block_hashes = prefetch_req.block_hashes[local_block_num:ext_block_num]
+        return ext_tokens, ext_block_hashes
+
+    def _build_prefetch_req(
+            self,
+            prefetch_req: "PrefetchRequest",
+            num_tokens: int,
+            block_hashes: list[BlockHash],
+    ) -> Request:
+        """构建预取 Request（公共构造，全量/降级/本地探测共用）。
+
+        Args:
+            num_tokens: prompt_token_ids 占位数（用 [0] 填充）。
+            block_hashes: 挂到 req.block_hashes 的 hash 列表。
+        """
+        req = Request(
+            request_id=prefetch_req.request_id,
+            agent_hint={"session_id": prefetch_req.session_id},
+            prompt_token_ids=[0] * num_tokens,
+            sampling_params=SamplingParams.from_optional(),
+            pooling_params=None,
+            is_prefetch_req=True,
+        )
+        req.block_hashes = block_hashes
+        return req
+
+    def _try_allocate(
+            self,
+            req: Request,
+            ext_tokens: int,
+            local_computed_tokens: int,
+            local_blocks: KVCacheBlocks
+    ) -> KVCacheBlocks | None:
+        """尝试分配 KV block，成功返回 blocks，失败返回 None。"""
+        return self.kv_cache_manager.allocate_slots(
+            req,
+            num_new_tokens=max(ext_tokens, 1),
+            num_new_computed_tokens=local_computed_tokens,
+            new_computed_blocks=local_blocks,
+        )
+
+    def _degrade_and_allocate(
+        self,
+        prefetch_req: "PrefetchRequest",
+        ext_tokens: int,
+        local_computed_tokens: int,
+        local_hit_block_hashes: list[BlockHash],
+        ext_block_hashes: list[BlockHash],
+        local_blocks: KVCacheBlocks,
+    ) -> tuple[int, list[BlockHash], Request | None, KVCacheBlocks | None]:
+        """全量放不下时按 chunk_size 向下阶梯截断 ext_tokens 重试分配。
+
+        返回 (实际 ext_tokens, 对应 total_hit_block_hashes, 构建的 req, 分配的 blocks)；
+        都放不下时 ext_tokens=0、req=None、blocks=None。
+        """
+        hash_block_size = self.block_size
+        chunk = self.config.prefetch_chunk_size
+        logger.warning(
+            f"PREFETCH degrade session={prefetch_req.session_id} "
+            f"ext_tokens={ext_tokens} local_tokens={local_computed_tokens} chunk={chunk}"
+        )
+        cur_ext = (ext_tokens // chunk) * chunk
+        while cur_ext > 0:
+            deg_block_num = int(cur_ext / hash_block_size)
+            deg_hashes = local_hit_block_hashes + ext_block_hashes[:deg_block_num]
+            req = self._build_prefetch_req(
+                prefetch_req, cur_ext + local_computed_tokens, deg_hashes)
+            blocks = self._try_allocate(req, cur_ext, local_computed_tokens, local_blocks)
+            if blocks:
+                logger.info(
+                    f"PREFETCH degrade_ok session={prefetch_req.session_id} "
+                    f"ext_tokens={cur_ext} local_tokens={local_computed_tokens}"
+                )
+                return cur_ext, deg_hashes, req, blocks
+            cur_ext -= chunk
+        logger.warning(
+            f"PREFETCH abort session={prefetch_req.session_id} reason=no_capacity"
+        )
+        return 0, [], None, None
+
     def process_prefetch_req(self, num_unfinished_requests: int) -> list[tuple[str, list[BlockHash]]]:
         """处理预取请求，返回 [(session_id, prefetched_block_hashes), ...] 供 SAM 更新 SSM。"""
         prefetch_results: list[tuple[str, list[BlockHash]]] = []
@@ -343,92 +462,64 @@ class SessionAwarePoolingManager(SessionEventListener):
         self.prefetch_running_queue = []
 
         # 处理当前轮次prefetch请求
-        process_prefetch_count = 0
         hash_block_size = self.block_size
+        process_prefetch_count = 0
         for i in range(0, len(self.prefetch_waiting_queue)):
             try:
                 tmp_prefetch_req = self.prefetch_waiting_queue[i]
                 process_prefetch_count += 1
 
-                local_hit_block_hashes = []
-                local_computed_tokens = 0
-                local_computed_block_num = 0
-
-                local_hit_req = Request(
-                    request_id=tmp_prefetch_req.request_id,
-                    agent_hint={"session_id": tmp_prefetch_req.session_id},
-                    prompt_token_ids=[0] * (tmp_prefetch_req.token_len + 1),
-                    sampling_params=SamplingParams.from_optional(),
-                    pooling_params=None,
-                    is_prefetch_req=True,
-                )
-                # 检查当前预取请求HBM命中情况
-                local_hit_req.block_hashes = tmp_prefetch_req.block_hashes
-                local_blocks, local_computed_tokens, _ = self.kv_cache_manager.get_computed_blocks(local_hit_req)
-
-                # 获取本地命中block hash
-                if local_computed_tokens > 0:
-                    local_computed_block_num = int(local_computed_tokens / hash_block_size)
-                    local_hit_block_hashes = tmp_prefetch_req.block_hashes[:local_computed_block_num]
+                # 1. 查本地 + 远端命中
+                local_blocks, local_computed_tokens, local_hit_block_hashes = (
+                    self._query_local_hit(tmp_prefetch_req))
+                ext_tokens, ext_block_hashes = (
+                    self._query_remote_hit(tmp_prefetch_req, local_computed_tokens))
                 logger.info(
-                    f"prefetch req: local hit tokens num {local_computed_tokens} of total {tmp_prefetch_req.token_len}, block num is {local_computed_block_num}"
+                    f"processing prefetch request {tmp_prefetch_req.request_id} "
+                    f"session_id {tmp_prefetch_req.session_id} "
+                    f"total_external_matched_tokens {ext_tokens} "
+                    f"local_computed_tokens {local_computed_tokens}"
                 )
 
-                exist_external_block_hash = []
-                total_external_matched_tokens = 0
-                external_matched_block_num = 0
+                if ext_tokens + local_computed_tokens == 0:
+                    continue
 
-                if local_computed_tokens != tmp_prefetch_req.token_len:
-                    # 查询远端剩余hash存活情况
-                    matched_tokens = self._lookup_remote_cache(
-                        block_hashes=tmp_prefetch_req.block_hashes,
-                        token_len=hash_block_size * len(tmp_prefetch_req.block_hashes),
+                # 纯本地命中：KV 已在 HBM，无需分配/搬运，跳过。
+                if ext_tokens == 0:
+                    logger.info(
+                        f"PREFETCH local_only session={tmp_prefetch_req.session_id} "
+                        f"local_tokens={local_computed_tokens}"
                     )
+                    prefetch_results.append(
+                        (tmp_prefetch_req.session_id, local_hit_block_hashes))
+                    continue
 
-                    if matched_tokens > local_computed_tokens:
-                        total_external_matched_tokens = matched_tokens - local_computed_tokens
-                        external_matched_block_num = int(matched_tokens / hash_block_size)
-                        exist_external_block_hash = tmp_prefetch_req.block_hashes[
-                            local_computed_block_num:external_matched_block_num
-                        ]
-                logger.info(
-                    f"processing prefetch request {tmp_prefetch_req.request_id} session_id {tmp_prefetch_req.session_id} "
-                    f"total_external_matched_tokens {total_external_matched_tokens} local_computed_tokens {local_computed_tokens}"
-                )
+                # 2. 构建请求并尝试全量分配
+                total_hit_block_hashes = local_hit_block_hashes + ext_block_hashes
+                tmp_req = self._build_prefetch_req(
+                    tmp_prefetch_req, ext_tokens + local_computed_tokens, total_hit_block_hashes)
+                new_blocks = self._try_allocate(
+                    tmp_req, ext_tokens, local_computed_tokens, local_blocks)
 
-                if total_external_matched_tokens + local_computed_tokens > 0:
-                    # HBM/远端有命中，尝试分配KV
-                    tmp_req = Request(
-                        request_id=tmp_prefetch_req.request_id,
-                        agent_hint={"session_id": tmp_prefetch_req.session_id},
-                        prompt_token_ids=[0] * (total_external_matched_tokens + local_computed_tokens),
-                        sampling_params=SamplingParams.from_optional(),
-                        pooling_params=None,
-                        is_prefetch_req=True,
-                    )
-                    local_hit_block_hashes.extend(exist_external_block_hash)
-                    total_hit_block_hashes = local_hit_block_hashes
-                    tmp_req.block_hashes = total_hit_block_hashes
-
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        tmp_req,
-                        num_new_tokens=max(total_external_matched_tokens, 1),
-                        num_new_computed_tokens=local_computed_tokens,
-                        new_computed_blocks=local_blocks,
-                    )
-                    if new_blocks:
-                        tmp_prefetch_req.dest_block_ids = self.kv_cache_manager.get_blocks(
-                            tmp_prefetch_req.request_id
-                        ).get_block_ids()
-                        tmp_prefetch_req.token_len = len(total_hit_block_hashes) * hash_block_size
-                        tmp_prefetch_req.vllm_cache_tokens = local_computed_tokens
-                    else:
+                # 3. 全量放不下 -> 降级
+                if not new_blocks:
+                    ext_tokens, total_hit_block_hashes, tmp_req, new_blocks = (
+                        self._degrade_and_allocate(
+                            tmp_prefetch_req, ext_tokens, local_computed_tokens,
+                            local_hit_block_hashes, ext_block_hashes, local_blocks))
+                    if not new_blocks:
                         break
-                    logger.debug(f"new_blocks is {new_blocks} ids {tmp_prefetch_req.dest_block_ids}")
-                    if total_external_matched_tokens > 0:
-                        self._submit_prefetch_to_scheduler(tmp_prefetch_req, total_external_matched_tokens)
-                    prefetch_results.append((tmp_prefetch_req.session_id, total_hit_block_hashes))
-                    self.prefetch_running_queue.append(tmp_req)
+
+                # 4. 分配成功，记录结果并提交搬运
+                tmp_prefetch_req.dest_block_ids = self.kv_cache_manager.get_blocks(
+                    tmp_prefetch_req.request_id).get_block_ids()
+                tmp_prefetch_req.token_len = len(total_hit_block_hashes) * hash_block_size
+                tmp_prefetch_req.vllm_cache_tokens = local_computed_tokens
+                self._submit_prefetch_to_scheduler(
+                    tmp_prefetch_req, ext_tokens + local_computed_tokens)
+                prefetch_results.append((tmp_prefetch_req.session_id, total_hit_block_hashes))
+                self.prefetch_running_queue.append(tmp_req)
+                logger.debug(f"new_blocks is {new_blocks} ids {tmp_prefetch_req.dest_block_ids}")
             except Exception as e:
                 logger.error("Prefetch failed for request %s: %s", tmp_prefetch_req.request_id, e)
                 traceback.print_exc()
@@ -498,13 +589,22 @@ def create_session_aware_pooling_manager(
     extra_config = transfer_config.kv_connector_extra_config
     if extra_config.get("use_layerwise", False):
         raise ValueError("Agent Hint remote cache management requires AscendStoreConnector with use_layerwise=false.")
+    # 预取降级粒度取 max_num_batched_tokens（即 --max-num-batched-tokens），
+    # 与 scheduler 的 chunked prefill 粒度对齐。
+    chunk_size = context.vllm_config.scheduler_config.max_num_batched_tokens
+    spm_config = SPMConfig(prefetch_chunk_size=chunk_size)
+    logger.info(f"Init SPM with prefetch_chunk_size={chunk_size}")
     backend = extra_config.get("backend")
     if backend == "mooncake":
         logger.info(f"Init session aware pooling manager for pooling backend {backend}")
-        return SessionAwarePoolingManager(context.kv_cache_manager, context.add_request, context.connector, context.hash_block_size)
+        return SessionAwarePoolingManager(
+            context.kv_cache_manager, context.add_request, context.connector,
+            context.hash_block_size, spm_config)
     elif backend == "memcache":
         logger.info(f"Init session aware pooling manager for pooling backend {backend}")
-        return MemcacheSessionAwarePoolingManager(context.kv_cache_manager, context.add_request, context.connector, context.hash_block_size)
+        return MemcacheSessionAwarePoolingManager(
+            context.kv_cache_manager, context.add_request, context.connector,
+            context.hash_block_size, spm_config)
     else:
         raise ValueError(
             "Agent Hint remote cache management requires kv_connector_extra_config['backend'] "
