@@ -32,6 +32,19 @@ _ENABLE_OFFLOAD_TTL_PROTECT = os.getenv("VLLM_ASCEND_OFFLOAD_TTL_PROTECT",
                                           "false").lower() in ("true", "1")
 
 
+# SSM 驱逐策略环境变量（见 SessionStateManager._try_evict_if_needed）：
+#   VLLM_ASCEND_SSM_MAX_SESSIONS            — 会话上限（高水位），达到即触发驱逐
+#   VLLM_ASCEND_SSM_EVICT_LOW_RATIO         — 低水位比例（0~1）。触发后一次驱逐到
+#                                             低水位 = 上限 × 比例，留出名额吸收新
+#                                             注册，避免每 step 重复触发驱逐 pass
+#   VLLM_ASCEND_SSM_BLOCKED_EVICT_TIMEOUT_S — 黑名单超时（秒）。blocked session
+#                                             超时后被强制淘汰（引用正常递减，数据安全）；
+#                                             <= 0 禁用强制淘汰（保持永久屏蔽）
+_SSM_MAX_SESSIONS = int(os.getenv("VLLM_ASCEND_SSM_MAX_SESSIONS", "100"))
+_SSM_EVICT_LOW_RATIO = float(os.getenv("VLLM_ASCEND_SSM_EVICT_LOW_RATIO", "0.8"))
+_SSM_BLOCKED_EVICT_TIMEOUT_S = float(os.getenv("VLLM_ASCEND_SSM_BLOCKED_EVICT_TIMEOUT_S", "3600"))
+
+
 @dataclass
 class EphemeralRange:
     """Ephemeral 保护范围"""
@@ -96,7 +109,9 @@ class SessionAwareManager:
         self._event_listeners: list[SessionEventListener] = []
 
         self._session_state_manager = SessionStateManager(
-            max_sessions=100,
+            max_sessions=_SSM_MAX_SESSIONS,
+            evict_low_ratio=_SSM_EVICT_LOW_RATIO,
+            blocked_evict_timeout_s=_SSM_BLOCKED_EVICT_TIMEOUT_S,
             session_hash_state=self._session_hashes,
             hash_state=self._hash_state,
             apply_evict_remote_cache_fn=self._on_session_evicted_remote,
@@ -1600,6 +1615,10 @@ class SessionLRU:
         """Update hash count used as evict ordering key."""
         self._session_hash_count[session_id] = count
 
+    def hash_count(self, session_id: str) -> int:
+        """Current hash count for a session (0 when unknown)."""
+        return self._session_hash_count.get(session_id, 0)
+
     def is_managed(self, session_id: str) -> bool:
         return session_id in self._lru
 
@@ -1610,14 +1629,20 @@ class SessionLRU:
         self,
         count: int = 1,
         active_session_ids: set[str] | None = None,
+        blocked_session_ids: set[str] | None = None,
     ) -> list[str]:
         """Return up to ``count`` inactive sessions, least-hash-count first.
 
         Ties on hash_count preserve LRU order (stable sort keeps older
-        entries first).
+        entries first). ``blocked_session_ids`` excludes inactive sessions
+        already known to be fully protected by active-share checks.
         """
         active = active_session_ids or set()
-        candidates = [sid for sid in self._lru if sid not in active]
+        blocked = blocked_session_ids or set()
+        candidates = [
+            sid for sid in self._lru
+            if sid not in active and sid not in blocked
+        ]
         candidates.sort(key=lambda sid: self._session_hash_count.get(sid, 0))
         return candidates[:count]
 
@@ -1652,15 +1677,18 @@ class SessionStateManager:
     def __init__(
         self,
         max_sessions: int = 1000,
+        evict_low_ratio: float = 0.8,
+        blocked_evict_timeout_s: float = 300.0,
         session_hash_state: dict[str, list[BlockHashState]] | None = None,
         hash_state: dict[BlockHash, BlockHashState] | None = None,
         apply_evict_remote_cache_fn: Callable[[str, list[BlockHash]], int | None] | None = None,
         apply_evict_kvblock_fn: Callable[[str, list[tuple[BlockHashState, list[int | None]]], bool], list[BlockHash]] | None = None,
     ):
         logger.info(
-            "SSM: __init__ max_sessions=%d shared_session_hash_state=%s shared_hash_state=%s "
+            "SSM: __init__ max_sessions=%d evict_low_ratio=%s blocked_evict_timeout_s=%s "
+            "shared_session_hash_state=%s shared_hash_state=%s "
             "has_evict_remote_cb=%s has_evict_kvblock_cb=%s",
-            max_sessions,
+            max_sessions, evict_low_ratio, blocked_evict_timeout_s,
             session_hash_state is not None,
             hash_state is not None,
             apply_evict_remote_cache_fn is not None,
@@ -1674,6 +1702,15 @@ class SessionStateManager:
         )
         self._lru = SessionLRU(max_sessions=max_sessions)
         self._active_session_ids: set[str] = set()
+        # 低水位 = 上限 × 比例：触发驱逐后一次降到低水位，留出名额吸收
+        # 新注册，避免每个请求 step 重复触发驱逐 pass。比例越接近 1，
+        # 单次驱逐越少、触发越频繁；= 1 退化为满才触发、一次只驱逐一个。
+        self._evict_low_watermark = int(max_sessions * min(max(evict_low_ratio, 0.0), 1.0))
+        # <= 0 禁用强制淘汰（blocked session 保持永久屏蔽）。
+        self._blocked_evict_timeout_s = blocked_evict_timeout_s
+        # _blocked_eviction_sessions的作用是当_try_evict_if_needed中驱逐时，被活跃共享挡住的session将会进入该字典
+        # (sid, ts)，后续相关hash变化移出
+        self._blocked_eviction_sessions: dict[str, float] = {}
 
         self._apply_evict_remote_cache_fn = apply_evict_remote_cache_fn
         self._apply_evict_kvblock_fn = apply_evict_kvblock_fn
@@ -1693,6 +1730,10 @@ class SessionStateManager:
         if session_id not in self._active_session_ids:
             logger.info("SSM: mark_session_active [%s]", session_id)
             self._active_session_ids.add(session_id)
+            # Active sessions are never eviction candidates.  Drop a stale
+            # blocked marker so it cannot suppress this session after it
+            # becomes inactive again.
+            self._blocked_eviction_sessions.pop(session_id, None)
         else:
             logger.debug("SSM: mark_session_active [%s] already active, no-op", session_id)
 
@@ -1701,6 +1742,7 @@ class SessionStateManager:
         if session_id in self._active_session_ids:
             logger.info("SSM: mark_session_inactive [%s]", session_id)
             self._active_session_ids.discard(session_id)
+            self._blocked_eviction_sessions.pop(session_id, None)
         else:
             logger.debug("SSM: mark_session_inactive [%s] not active, no-op", session_id)
 
@@ -1905,11 +1947,12 @@ class SessionStateManager:
         is_session_op: bool | None = None,
         start: int | None = None,
         end: int | None = None,
+        force: bool = False,
     ) -> dict[str, list[tuple[BlockHashState, list[int | None]]]]:
         logger.debug(
             "SSM: classify_evict_work enter [%s] states=%d is_session_op=%s range=[%s,%s) "
-            "session_hash_len=%d active_sessions=%s",
-            session_id, len(states), is_session_op, start, end,
+            "force=%s session_hash_len=%d active_sessions=%s",
+            session_id, len(states), is_session_op, start, end, force,
             len(self._session_hash_state.get(session_id, [])),
             self._active_session_ids,
         )
@@ -1921,7 +1964,10 @@ class SessionStateManager:
           - ``hbm_and_remote_work``: [(state, block_ids_per_group) for state in exclusive_states]
                                     ref_sessions 只剩当前 sid, SSM 已删 state entry
           - ``skipped``:            [state for state in active_share_protected]
-                                    no change
+                                    no change (force=True 时无 skipped：
+                                    active-share 保护被跳过，被保护的 hash
+                                    按普通共享 hash 处理 —— 仅减本 session
+                                    引用，数据仍由活跃 session 持有)
           Each work entry is ``(state, block_ids_snapshot)`` — snapshot
           taken before the block list is cleared, so callers can still
           locate the concrete HBM blocks to release.
@@ -1936,9 +1982,12 @@ class SessionStateManager:
         hbm_and_remote_work: list[tuple[BlockHashState, list[int | None]]] = []
         skipped: list[BlockHashState] = []
         for state in states:
-            if state.is_shared_with_active_session(session_id, self._is_session_active):
+            if not force and state.is_shared_with_active_session(
+                session_id, self._is_session_active
+            ):
                 skipped.append(state)
                 continue
+            # 注意：这里不清空 _blocked_eviction_sessions。
             state.ref_sessions.discard(session_id)
             state.ref_count = max(0, state.ref_count - 1)
             block_ids_snapshot = state.snapshot_block_ids()
@@ -2001,8 +2050,8 @@ class SessionStateManager:
                 self._lru.touch(session_id)
                 self._lru.set_hash_count(session_id, len(remaining))
 
-        logger.info("SSM: classify_evict_work [%s] hbm_only=%d hbm_and_remote=%d skipped=%d (is_session=%s)",
-                     session_id, len(hbm_only_work), len(hbm_and_remote_work), len(skipped), is_session_op)
+        logger.info("SSM: classify_evict_work [%s] hbm_only=%d hbm_and_remote=%d skipped=%d (is_session=%s force=%s)",
+                     session_id, len(hbm_only_work), len(hbm_and_remote_work), len(skipped), is_session_op, force)
         return {"hbm_only_work": hbm_only_work, "hbm_and_remote_work": hbm_and_remote_work, "skipped": skipped}
 
     # ════════════════════════════════════════════════════════════════
@@ -2040,70 +2089,167 @@ class SessionStateManager:
             self._lru.touch(session_id)
 
     def _try_evict_if_needed(self) -> None:
-        """Proactively evict inactive sessions until the LRU is no longer full.
+        """Proactively evict inactive sessions down to the low watermark.
 
-        Drives one session per iteration; re-checks ``is_full`` after each
-        eviction so a multi-session overflow is fully drained in one call.
-        Stops early if no inactive candidate is available (avoids spinning
-        while all remaining sessions are active).
+        Trigger: ``len(lru) >= max_sessions`` (high watermark).  Once
+        triggered, drives one session per iteration until the LRU reaches
+        the low watermark (``max_sessions * evict_low_ratio``), so a
+        multi-session overflow is drained in one call and the freed headroom
+        absorbs new registrations without re-triggering a pass every step.
+
+        Expired blocked sessions are force-evicted UP FRONT by
+        ``_force_evict_expired`` (they have already waited a full timeout
+        period), then the normal loop evicts non-blocked inactive sessions
+        down to the low watermark.  A session whose eviction is a complete
+        no-op (every hash active-share protected) is stamped in
+        ``_blocked_eviction_sessions`` and skipped until it expires; force
+        eviction decrements refs normally, so hashes still shared with
+        active sessions survive (data intact) and the blocked session only
+        drops its bookkeeping claims.  Set the timeout <= 0 to disable
+        force eviction (blocked sessions stay shielded forever).
         """
         if not self._lru.is_full():
             logger.debug("SSM: _try_evict_if_needed LRU not full (lru=%d max=%d), no-op",
                          len(self._lru), self._lru.max_sessions)
             return
+
+        now = time.monotonic()
+        # timeout < 0 视为配置错误：告警并禁用 force（全部按未超时屏蔽，
+        if self._blocked_evict_timeout_s < 0 and self._blocked_eviction_sessions:
+            logger.warning(
+                "SSM: _try_evict_if_needed blocked_evict_timeout_s=%s < 0, "
+                "force eviction disabled (%d blocked sessions stay shielded)",
+                self._blocked_evict_timeout_s,
+                len(self._blocked_eviction_sessions))
+
+        #   不在 LRU      -> 残留标记，顺手清掉
+        #   已超时        -> force 候选
+        #   其余          -> 未超时 blocked，继续屏蔽
+        # timeout <= 0 时无超时分支，全部进 blocked_active（永久屏蔽）。
+        blocked_active: set[str] = set()
+        force_all: set[str] = set()
+        for sid, ts in list(self._blocked_eviction_sessions.items()):
+            if not self._lru.is_managed(sid):
+                self._blocked_eviction_sessions.pop(sid, None)
+            elif (self._blocked_evict_timeout_s > 0
+                  and now - ts >= self._blocked_evict_timeout_s):
+                force_all.add(sid)
+            else:
+                blocked_active.add(sid)
+        # 排除集（全部黑名单）快照：blocked + expired 都不进普通候选
+        excluded_blocked = blocked_active | force_all
+        force_candidates = set(force_all)
+
         logger.info(
-            "SSM: _try_evict_if_needed enter lru_len=%d max=%d is_full=%s active_count=%d",
-            len(self._lru), self._lru.max_sessions, self._lru.is_full(),
-            len(self._active_session_ids),
+            "SSM: _try_evict_if_needed enter lru_len=%d max=%d low=%d is_full=%s "
+            "active_count=%d blocked=%d force_candidates=%d",
+            len(self._lru), self._lru.max_sessions, self._evict_low_watermark,
+            self._lru.is_full(), len(self._active_session_ids),
+            len(blocked_active), len(force_candidates),
         )
+        # 已过水线时，先把超时 blocked 候选强制清掉（它们已等满一个超时
+        # 周期，优先于普通候选处理），再进入常规驱逐循环。
+        self._force_evict_expired(force_candidates)
+
         remaining_budget = len(self._lru)
-        while self._lru.is_full() and remaining_budget > 0:
+        while len(self._lru) > self._evict_low_watermark and remaining_budget > 0:
             remaining_budget -= 1
             candidates = self._lru.get_evict_candidates(
-                count=1, active_session_ids=self._active_session_ids)
+                count=1,
+                active_session_ids=self._active_session_ids,
+                blocked_session_ids=excluded_blocked,
+            )
             if not candidates:
                 logger.debug(
-                    "SSM: _try_evict_if_needed no inactive candidate (lru=%d active=%d), stop",
-                    len(self._lru), len(self._active_session_ids),
+                    "SSM: _try_evict_if_needed no candidate (lru=%d active=%d blocked=%d), stop",
+                    len(self._lru), len(self._active_session_ids), len(blocked_active),
                 )
                 return
-
             sid = candidates[0]
-            logger.info("SSM: _try_evict_if_needed LRU full (%d >= %d), evicting [%s]",
-                         len(self._lru), self._lru.max_sessions, sid)
 
-            # 1. slice states (whole session)
-            states = self._session_hash_state.get(sid, [])
-            if not states:
-                # 空 session（短请求未满一个 hash block）：pop 残留的空列表
-                # 键 + 清 LRU 条目
-                self._session_hash_state.pop(sid, None)
-                self._lru.remove(sid)
+            logger.info("SSM: _try_evict_if_needed above low watermark (%d > %d, max=%d), evicting [%s] force=%s",
+                         len(self._lru), self._evict_low_watermark, self._lru.max_sessions, sid, False)
+
+            evict_work = self._evict_one_session(sid, force=False)
+            if evict_work is None:
+                # 空 session 残留清理（在 _evict_one_session 内完成）
                 continue
 
-            # 2. classify + mutate state (pop _session_hash_state + remove LRU inside)
-            #    LRU 驱逐是 session-evict 的特例（SSM 触发，无 Controller 介入），
-            #    显式传 is_session_op=True
-            evict_work = self.classify_evict_work(sid, states, is_session_op=True)
-            hbm_only_work = evict_work["hbm_only_work"]
-            hbm_and_remote_work = evict_work["hbm_and_remote_work"]
+            # 全部 skipped 且零进展（states 非空时每个 state 必落在三个
+            # 桶之一，无进展即全部 skipped）→ 盖章，超时后由
+            # _force_evict_expired 强制淘汰。
+            progressed = bool(evict_work["hbm_only_work"]
+                              or evict_work["hbm_and_remote_work"])
+            if not progressed and evict_work.get("skipped"):
+                # Do not retry this candidate on every scheduler step.
+                # Record the block time; the entry expires after
+                # _blocked_evict_timeout_s and is then force-evicted.
+                # The marker is invalidated only when the blocked session
+                # itself re-activates (mark_session_active).
+                self._blocked_eviction_sessions[sid] = time.monotonic()
+                # 本轮新盖章的不再参与本 pass 后续选择（避免重复尝试）
+                excluded_blocked.add(sid)
 
-            # 3. SAM applies HBM + TTL
-            freed_hashes: list[BlockHash] = []
-            if self._apply_evict_kvblock_fn is not None:
-                all_work = hbm_only_work + hbm_and_remote_work
-                freed_hashes = self._apply_evict_kvblock_fn(
-                    sid, all_work, True) or []
+    def _force_evict_expired(self, force_candidates: set[str]) -> None:
+        """超时强制淘汰：pass 开始时先把已过期 blocked session 整出 LRU。
 
-            # 4. notify SPM (freed = exclusive hashes, safe to delete remote)
-            if self._apply_evict_remote_cache_fn is not None and freed_hashes:
-                self._apply_evict_remote_cache_fn(sid, freed_hashes)
+        仅在水线之上执行；force 驱逐跳过 active-share 保护判定，被保护
+        hash 按普通共享 hash 仅减引用（数据由活跃 session 继续持有），
+        独占 hash 正常释放并通知 SPM。每轮选 hash 数最少的（与常规策略
+        一致），直到低水位或候选耗尽。
+        """
+        while len(self._lru) > self._evict_low_watermark and force_candidates:
+            sid = min(force_candidates, key=lambda s: self._lru.hash_count(s))
+            force_candidates.discard(sid)
+            logger.debug("SSM: _force_evict_expired above low watermark (%d > %d), evicting [%s] force=%s",
+                        len(self._lru), self._evict_low_watermark, sid, True)
+            self._evict_one_session(sid, force=True)
 
-            logger.info(
-                "SSM: _try_evict_if_needed [%s] done — states=%d hbm_only=%d "
-                "hbm_and_remote=%d skipped=%d freed_hashes=%d (spm_notified=%s)",
-                sid, len(states), len(hbm_only_work), len(hbm_and_remote_work),
-                len(evict_work.get("skipped", [])), len(freed_hashes),
-                bool(freed_hashes) and self._apply_evict_remote_cache_fn is not None,
-            )
+    def _evict_one_session(self, sid: str, force: bool) -> dict | None:
+        """驱逐单个 session：slice states → classify+mutate → SAM apply → SPM。
+
+        返回 evict_work；session 无 states（空列表残留）时完成清理并返回
+        None（未执行 classify）。force=True 时顺带销黑名单章（session 已
+        整出 LRU）；force=False 的盖章由调用方根据返回的 evict_work 决定。
+        """
+        # 1. slice states (whole session)
+        states = self._session_hash_state.get(sid, [])
+        if not states:
+            # 空 session（短请求未满一个 hash block）：pop 残留的空列表
+            # 键 + 清 LRU 条目
+            self._session_hash_state.pop(sid, None)
+            self._blocked_eviction_sessions.pop(sid, None)
+            self._lru.remove(sid)
+            return None
+
+        # 2. classify + mutate state (pop _session_hash_state + remove LRU inside)
+        #    LRU 驱逐是 session-evict 的特例（SSM 触发，无 Controller 介入），
+        #    显式传 is_session_op=True。force=True 时跳过 active-share 保护：
+        #    被保护 hash 按普通共享 hash 仅减引用（数据由活跃 session 继续持有）。
+        evict_work = self.classify_evict_work(sid, states, is_session_op=True, force=force)
+        hbm_only_work = evict_work["hbm_only_work"]
+        hbm_and_remote_work = evict_work["hbm_and_remote_work"]
+        if force:
+            # 强制淘汰完成：该 session 已整出 LRU，清理其黑名单标记。
+            self._blocked_eviction_sessions.pop(sid, None)
+
+        # 3. SAM applies HBM + TTL
+        freed_hashes: list[BlockHash] = []
+        if self._apply_evict_kvblock_fn is not None:
+            all_work = hbm_only_work + hbm_and_remote_work
+            freed_hashes = self._apply_evict_kvblock_fn(
+                sid, all_work, True) or []
+
+        # 4. notify SPM (freed = exclusive hashes, safe to delete remote)
+        if self._apply_evict_remote_cache_fn is not None and freed_hashes:
+            self._apply_evict_remote_cache_fn(sid, freed_hashes)
+
+        logger.debug(
+            "SSM: _try_evict_if_needed [%s] done — states=%d hbm_only=%d "
+            "hbm_and_remote=%d skipped=%d freed_hashes=%d force=%s (spm_notified=%s)",
+            sid, len(states), len(hbm_only_work), len(hbm_and_remote_work),
+            len(evict_work.get("skipped", [])), len(freed_hashes), force,
+            bool(freed_hashes) and self._apply_evict_remote_cache_fn is not None,
+        )
+        return evict_work
 
