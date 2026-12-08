@@ -15,17 +15,13 @@ from vllm.v1.core.kv_cache_utils import (
 
 @dataclass(slots=True)
 class AgentHintKVCacheBlock(KVCacheBlock):
-    # Sessions currently referencing this block (block → session reverse
-    # index). Written by SAM on allocate / cache-hit; discarded on evict;
-    # cleared when the block's cached hash is wiped for reuse. SSM never
-    # touches this field.
-    # Zone-B membership is derived: len(sessions) > 0 keeps the block in
-    # zone B (offload does not touch sessions, so offloaded blocks stay
-    # anchored until explicitly evicted or physically reused — replacing
-    # both the old _is_offload_block flag and the dual-counter scheme;
-    # design §7.1 decision: compute len() instead of caching a counter,
-    # len(set) is O(1) and no set/counter drift is possible).
+    # Sessions whose KV is currently in HBM. Offload removes the current
+    # session from this set, while evict also consumes the retained reference.
     _sessions: set[str] = field(default_factory=set)
+    # Sessions whose references have not been explicitly evicted. Keeping the
+    # IDs (rather than only a counter) prevents an old session's delayed evict
+    # from consuming a new user's reference after physical block reuse.
+    _retained_sessions: set[str] = field(default_factory=set)
     _ttl_expire_at: float = 0.0
     # Bucket index in zone B (-1 when the block is not in zone B).
     # Set by FreeKVCacheBlockQueue when the block is inserted into a B-zone
@@ -44,6 +40,16 @@ class AgentHintKVCacheBlock(KVCacheBlock):
     @property
     def num_session_refs(self) -> int:
         return len(self._sessions)
+
+    @property
+    def retained_sessions(self) -> set[str]:
+        return self._retained_sessions
+
+    @property
+    def retained_session_refs(self) -> int:
+        # Normally equal to len(_sessions). Offload only removes _sessions,
+        # so a fully offloaded block stays in zone B, bucket 0.
+        return len(self._retained_sessions)
 
     @property
     def ttl_expire_at(self) -> float:
@@ -77,6 +83,7 @@ class AgentHintKVCacheBlock(KVCacheBlock):
 
     def reset_session_state(self) -> None:
         self._sessions.clear()
+        self._retained_sessions.clear()
         self._ttl_expire_at = 0.0
         self._zone_b_bucket = -1
         self._heap_index = -1
@@ -107,11 +114,9 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
     def __init__(self, blocks: list[KVCacheBlock]) -> None:
         super().__init__(blocks)
 
-        # A zone: allocatable blocks without any session refs
-        #         (len(sessions) == 0).
+        # A zone: allocatable blocks without current or retained session refs.
         # B zone: allocatable blocks with session refs — either a current
-        #         session ref or a session-aware ref not yet consumed by an
-        #         explicit evict.
+        #         session ref or a retained ref not yet consumed by evict.
         # C zone: deadline-protected blocks.
         # Assume all the blocks are in the A zone at first.
         self.zone1_end: KVCacheBlock | None = blocks[-1] if blocks else None
@@ -365,7 +370,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
                 else:
                     self.zone_c_end = None
 
-            if block.num_session_refs > 0:
+            if block.num_session_refs > 0 or block.retained_session_refs > 0:
                 self.promote_to_zone_b(block)
                 logger.debug(
                     f"lazy_scan_zone_c: Promoted expired C-zone block id {block.block_id} "
@@ -516,13 +521,12 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         num_free_blocks by 1.
 
         Zone A:
-            Blocks without any session references (num_session_refs == 0,
-            i.e. len(sessions) == 0).
+            Blocks without current or retained session references.
 
         Zone B:
-            Blocks with session references (num_session_refs > 0), grouped
-            into buckets by num_session_refs.  Within each bucket, blocks
-            are in FIFO order.
+            Blocks with current or retained session references, grouped into
+            buckets by num_session_refs. Offloaded blocks therefore use bucket
+            0. Within each bucket, blocks are in FIFO order.
 
         Zone C:
             TTL-protected blocks.  The linked list is in FIFO insertion
@@ -553,7 +557,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
             self._heap_push(block)
             self.zone_c_end = block
 
-        elif block.num_session_refs > 0:
+        elif block.num_session_refs > 0 or block.retained_session_refs > 0:
             logger.debug("append: Appending block id %s to zone B.", block.block_id)
 
             # B 区使用桶分组: 按 num_session_refs 值分桶, 桶内 FIFO.
@@ -605,7 +609,9 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         )
 
         blocks_only_zone_a = all(
-            not block.is_ephemeral and block.num_session_refs == 0
+            not block.is_ephemeral
+            and block.num_session_refs == 0
+            and block.retained_session_refs == 0
             for block in blocks
         )
 
@@ -805,9 +811,9 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         if block.is_ephemeral:
             # C区：ephemeral 保护中，不可分配
             self.promote_to_zone_c(block)
-        elif block.num_session_refs > 0:
-            # B区：无 ephemeral 保护，但当前 session 引用或
-            # session-aware 引用（尚未被显式 evict 消耗）仍存在
+        elif block.num_session_refs > 0 or block.retained_session_refs > 0:
+            # B区：当前 HBM 引用或 offload 后保留的引用尚未 evict。
+            # 桶序号只看当前引用数，因此纯 offload block 位于 bucket 0。
             self.promote_to_zone_b(block)
         else:
             # A区：无保护、无引用，优先分配

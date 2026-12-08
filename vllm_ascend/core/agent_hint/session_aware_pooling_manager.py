@@ -231,13 +231,13 @@ class SessionAwarePoolingManager(SessionEventListener):
         """block 保护"""
         self.key_tracker.add_hashes(session_id, block_hashes)
 
-    def on_session_blocks_removed(
+    def on_session_evicted(
         self,
         session_id,
         block_hashes: list[BlockHash],
-    ) -> int:
-        """block 移除"""
-        return self.key_tracker.remove_hashes(session_id, block_hashes)
+    ) -> None:
+        """session evict 时清理 block 记账。"""
+        self.key_tracker.remove_hashes(session_id, block_hashes)
 
     # --- 调度循环集成 ---
     def _lookup_remote_cache(self, block_hashes: list[BlockHash], token_len: int) -> int:
@@ -273,7 +273,7 @@ class SessionAwarePoolingManager(SessionEventListener):
         session_id: str | None = None,
         block_hashes: list[BlockHash] | None = None,
     ) -> int:
-        return self.on_session_blocks_removed(session_id, block_hashes)
+        return self.key_tracker.remove_hashes(session_id, block_hashes)
 
     def on_context_management_prefetch(
         self,
@@ -317,12 +317,6 @@ class SessionAwarePoolingManager(SessionEventListener):
                 f"and failed to add to the queue"
             )
             return False
-
-    def on_context_management_evict(
-            self,
-            block_hashes: list[BlockHash] = None,
-    ):
-        pass
 
     def on_context_management_offload(
             self,
@@ -556,10 +550,12 @@ class MemcacheSessionAwarePoolingManager(SessionAwarePoolingManager):
         )
         self.num_cache_levels = int(os.environ.get("NUM_CACHE_LEVELS", 2))
 
-    def on_context_management_evict(
+    def on_session_evicted(
         self,
-        block_hashes: list[BlockHash] = None,
-    ):
+        session_id,
+        block_hashes: list[BlockHash],
+    ) -> None:
+        super().on_session_evicted(session_id, block_hashes)
         if self.num_cache_levels == 2:
             self.on_context_management_offload(block_hashes)
         elif self.num_cache_levels == 3:

@@ -11,11 +11,11 @@ class SessionEventListener(Protocol):
         block_hashes: list[BlockHash],
     ) -> None: ...
 
-    def on_session_blocks_removed(
+    def on_session_evicted(
         self,
         session_id,
         block_hashes: list[BlockHash],
-    ) -> int: ...
+    ) -> None: ...
 
     def on_context_management_offload(
         self,
@@ -40,11 +40,6 @@ class SessionEventListener(Protocol):
         session_id: str | None = None,
         block_hashes: list[BlockHash] = None,
     ) -> bool: ...
-
-    def on_context_management_evict(
-        self,
-        block_hashes: list[BlockHash] = None,
-    ) -> int: ...
 
     def on_session_ttl_expired(
         self,

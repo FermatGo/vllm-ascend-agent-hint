@@ -79,7 +79,9 @@ class SessionAwareManager:
       ``block_ids_per_group``），SSM 负责增删 entry 与字段维护。
     - ``block.sessions: set[str]`` — block → session 反向索引（替代原
       ``_block_sessions`` 3D 表），由本类在 allocate / cache-hit 路径写入，
-      在 evict / hash 复用清理时 discard / clear。
+      在 offload / evict / hash 复用清理时 discard / clear。
+    - ``block.retained_session_refs`` — 尚未 evict 的 session 引用数；
+      offload 不减少该值，使 block 留在 B 区 bucket 0。
 
     不再维护：``_sessions``（父子表，父子语义由上层维护）、
     ``_session_blocks`` / ``_block_sessions``（双向索引表）、
@@ -152,9 +154,6 @@ class SessionAwareManager:
                 for block_id in block_ids:
                     block = self._get_block(block_id)
 
-                    # 清理该物理 block 的所有旧 session 引用（含 TTL 与 state 反向清理）
-                    self.clear_block_session_refs(block_id)
-
                     # block本身清理的session_ref_cnt和ttl_expire_at
                     self._reset_block_state(block)
             return
@@ -207,7 +206,8 @@ class SessionAwareManager:
     ) -> None:
         """allocate / cache-hit 统一注册路径（设计 §4.1）。
 
-        两个路径都要写 ``block.sessions`` + 填 ``BlockHashState.block_ids_per_group``。
+        两个路径都要写 block 的当前/保留引用，并填
+        ``BlockHashState.block_ids_per_group``。
         state 层的 ref_count / ref_sessions 已由 register_session_block_hash
         （on_request_scheduled 时 SSM diff 注册）建立，本方法不重复加 ref，
         只维护 HBM 物理引用与 block meta：
@@ -239,12 +239,6 @@ class SessionAwareManager:
                 block = self._get_block(block_id)
 
                 if not is_cache_hit:
-                    # 防御性清理：正常流程中 block 复用钩子（hash 重置前）
-                    # 已清掉旧 session 引用；此处兜底处理绕过钩子的路径。
-                    # 必须在 reset_session_state 之前调用（需要 block_hash
-                    # 反查 _hash_state）。新分配 block 属于活跃请求
-                    # （ref_cnt > 0，不在 free queue），重置安全。
-                    self.clear_block_session_refs(block_id)
                     self._reset_block_state(block)
 
                 # allocate_slots理论上只传 newly-cached blocks，保留检查用于防御异常情况。
@@ -254,6 +248,14 @@ class SessionAwareManager:
 
                 physical_hash = get_block_hash(block.block_hash)
                 state = self._hash_state.get(physical_hash)
+
+                # 处理某session offload 后再次使用发起同一 请求hash：把 state 中的保留引用恢复成
+                # 当前 HBM 引用。block 的 retained 集合按 sid 幂等添加。
+                reactivating_offloaded_ref = (
+                    state is not None and session_id in state.offloaded_sessions
+                )
+                if reactivating_offloaded_ref:
+                    state.add_ref(session_id)
 
                 # 填 BlockHashState.block_ids_per_group（两个路径都填；
                 # register 时为全 None，此处填入实际 block_id）
@@ -282,10 +284,11 @@ class SessionAwareManager:
                     )
                 ttl_expire_at = now + ephemeral_range.ttl if is_ephemeral and ephemeral_range is not None else 0.0
 
+                # 对应的物理block操作
                 if not is_cache_hit:
-                    # 新分配：建立当前 session 引用（block 已在前面
-                    # clear + reset 过，sessions 为空，add 即为唯一引用）
+                    # 新分配：block 已在前面 reset，两个 session 集合均为空。
                     block.sessions.add(session_id)
+                    block.retained_sessions.add(session_id)
                     self._update_block_meta(
                         block_id,
                         ttl_expire_at=ttl_expire_at,
@@ -302,6 +305,7 @@ class SessionAwareManager:
                     is_registered = session_id in block.sessions
                     if not is_registered:
                         block.sessions.add(session_id)
+                        block.retained_sessions.add(session_id)
                         self._update_block_meta(
                             block_id,
                             # None 表示不覆盖其他 session 已经设置的 block TTL。
@@ -365,9 +369,8 @@ class SessionAwareManager:
             block_id, session_id,
         )
 
-        # 统一接口：TTL 到期只清除 block 的 TTL，不动两个引用计数
-        # （session 引用仍在，num_session_refs 保持为 block.sessions
-        # 的投影）。这会导致 block 的 is_ephemeral() 返回 False，
+        # 统一接口：TTL 到期只清除 block 的 TTL，不动当前/保留引用。
+        # 这会导致 block 的 is_ephemeral() 返回 False，
         # FreeKVCacheBlockQueue.on_block_meta_changed 自动重评估分区，
         # 剩余引用使 block 落入 B 区。
         self._update_block_meta(
@@ -378,9 +381,8 @@ class SessionAwareManager:
     def clear_block_session_refs(self, block_id: int) -> None:
         """清除指定 block 的所有 session 引用（§7.1：SAM 只改 HBM block + TTL）。
 
-        只清理 block 侧：``block.sessions.clear()`` + 两个计数归零
-        （``set_session_state``）+ 清理各旧 session 在 TTLManager 中对
-        此 block 的 per-block 表项。**不改 state 层**（ref_count /
+        只清理 block 侧的当前/保留 session 集合并重置 TTL。
+        **不改 state 层**（ref_count / offloaded_sessions /
         ref_sessions / ``_hash_state`` / ``_session_hashes`` 由 SSM 维护）——
         被复用 block 上旧 session 的 state 引用由 SSM 既有路径收敛：
         该 session 下次请求的 register diff（removed 分支减 ref）、
@@ -391,7 +393,7 @@ class SessionAwareManager:
         """
         block = self._get_block(block_id)
         session_ids = list(block.sessions)
-        if not session_ids:
+        if not session_ids and block.retained_session_refs == 0:
             logger.debug("SAM: clear_block_session_refs block=%d no sessions, no-op", block_id)
             return
 
@@ -415,7 +417,8 @@ class SessionAwareManager:
             )
 
         block.sessions.clear()
-        # 物理引用全部终结（num_session_refs 派生自 sessions，自动归零）
+        block.retained_sessions.clear()
+        # 物理引用全部终结。
         self._update_block_meta(
             block_id,
             ttl_expire_at=0.0,
@@ -465,8 +468,8 @@ class SessionAwareManager:
     def _on_session_evicted_remote(self, session_id: str, freed_hashes: list[BlockHash]) -> None:
         """evict 后统一通知 SPM（Controller 路径与 SSM LRU 路径共用）。
 
-        - ``session_blocks_removed``：SPM 侧 SessionKeyTracker 记账清理；
-        - ``context_management_evict``：远端数据实际删除（按 backend 实现）。
+        SPM 在 ``session_evicted`` 中统一清理 SessionKeyTracker 记账，
+        并按 backend 实现删除远端数据。
         """
         if not freed_hashes:
             logger.debug("SAM: _on_session_evicted_remote session=%s no freed_hashes, no-op", session_id)
@@ -475,8 +478,7 @@ class SessionAwareManager:
             "SAM: _on_session_evicted_remote session=%s freed_hashes=%d",
             session_id, len(freed_hashes),
         )
-        self._notify_event("session_blocks_removed", session_id=session_id, block_hashes=freed_hashes)
-        self._notify_event("context_management_evict", block_hashes=freed_hashes)
+        self._notify_event("session_evicted", session_id=session_id, block_hashes=freed_hashes)
 
     def _execute_prefetch(self, session_id: str, block_hashes: list[BlockHash]) -> int:
         """通知 SPM 创建远端预取任务。"""
@@ -499,19 +501,17 @@ class SessionAwareManager:
     ) -> list[BlockHash]:
         """SAM 侧 HBM + TTL apply for evict（设计 §4.4 / §4.5）。
 
-        只改 HBM block + TTL：``block.sessions.discard`` /
-        ``set_session_state`` + ``_ttl_manager.remove``。
+        只改 HBM block + TTL：解除 block 的当前/保留 session 引用，
+        并清理 ``_ttl_manager`` 表项。
         不碰 ref_count / ref_sessions / _hash_state / _session_hashes
         （这些由 SSM 在 classify_evict_work 中维护）。
 
         入参 work 为 SSM 分类结果（hbm_only_work + hbm_and_remote_work），
         每个 entry 为 ``(state, block_ids_per_group 快照)``。SAM 只对
-        ``state.ref_count == 0``（独占 hash）的 state 清空 block 引用并计入
-        freed_hashes；对共享 hash 的 block 仅 discard 当前 sid（block 仍被
-        其他 session 持有，保持其 TTL / 计数不被破坏）。
+        ``not state.has_session_refs`` 的 state 计入 freed_hashes；对共享
+        hash 的 block 仅解除当前 sid（包括已 offload 的保留引用）。
 
-        返回 freed_hashes：仅含 ref_count 归 0（无其他 session 共享）的
-        hash，调用方据此通知 SPM 删除远端数据。
+        返回 freed_hashes：仅含当前和 offloaded 引用均已清空的 hash。
         """
         logger.debug(
             "SAM: apply_evict_kvblock enter session=%s is_session_op=%s work=%d",
@@ -524,7 +524,7 @@ class SessionAwareManager:
         skipped_no_ref = 0
 
         for state, block_ids in work:
-            is_exclusive = state.ref_count == 0
+            is_exclusive = not state.has_session_refs
             if is_exclusive:
                 freed_hashes.append(state.block_hash)
             for bid in block_ids:
@@ -532,25 +532,27 @@ class SessionAwareManager:
                     continue
                 seen_block_ids.add(bid)
                 block = self._get_block(bid)
-                if session_id not in block.sessions:
-                    # 该 session 在此 block 上没有物理引用（重复 evict /
-                    # 引用已在 block 复用时清理），幂等跳过
+                if (session_id not in block.sessions
+                        and session_id not in block.retained_sessions):
+                    # 重复 evict / 引用已在 block 复用时清理，幂等跳过。
                     skipped_no_ref += 1
                     continue
                 block.sessions.discard(session_id)
+                block.retained_sessions.discard(session_id)
+                # offload 只清当前 sessions；evict 还必须消费 retained 引用。
                 # 逐 block 清理该 session 的 ephemeral TTL 表项，
                 # 防止残留条目到期后误清新使用者的保护
                 self._update_block_meta(
                     bid,
-                    # TTL 仅在 block 上不再有任何 session 引用时清零；
-                    # 还有其他 session 持有时保留（其 ephemeral 保护可能仍在）
+                    # 当前 HBM 引用为空时清 TTL；retained 引用只决定 B 区，
+                    # 不应继续保留其他已 offload session 的 ephemeral TTL。
                     ttl_expire_at=0.0 if not block.sessions else None,
                 )
 
         # TTL 清理在 SAM 内部做（SAM 负责 TTL）。session-evict 与 range-evict
-        # 均清理该 session 的 hash 维度 TTL 记录（block_id=-1 语义，
+        # 均清理该 session 的 hash 维度 TTL 记录（以 block_id=0 标识）。
         if (0, session_id) in self._ttl_manager._entries:
-            self._ttl_manager.remove(block_id=-1, session_id=session_id)
+            self._ttl_manager.remove(block_id=0, session_id=session_id)
         else:
             logger.debug(
                 "SAM: apply_evict_kvblock [%s] no hash-level TTL entry, skip ttl_manager.remove",
@@ -665,9 +667,31 @@ class SessionAwareManager:
                     )
                 for session_id, block_hashes in results:
                     self._session_state_manager.process_prefetch_hashes(session_id, block_hashes)
+                    self._restore_prefetched_blocks(session_id, block_hashes)
                 break
         else:
             logger.debug("SAM: process_prefetch_req no listener with process_prefetch_req handler")
+
+    def _restore_prefetched_blocks(
+        self, session_id: str, block_hashes: list[BlockHash],
+    ) -> None:
+        """Restore current block refs after an offloaded hash is prefetched."""
+        seen_block_ids: set[int] = set()
+        for block_hash in block_hashes:
+            state = self._hash_state.get(block_hash)
+            if state is None or session_id not in state.ref_sessions:
+                continue
+            for bid in state.block_ids_per_group:
+                if bid is None or bid in seen_block_ids:
+                    continue
+                seen_block_ids.add(bid)
+                block = self._get_block(bid)
+                # retained_sessions 同时验证该物理 block 仍属于此 session，
+                # 避免旧绑定指向已复用 block 时误加引用。
+                if (session_id in block.retained_sessions
+                        and session_id not in block.sessions):
+                    block.sessions.add(session_id)
+                    self._update_block_meta(bid)
 
     def _notify_event(self, event_type: str, **kwargs):
         """通知所有监听器"""
@@ -789,15 +813,7 @@ class SessionAwareManager:
         block_id: int,
         ttl_expire_at: float | None = None,
     ) -> None:
-        """Update block TTL metadata and re-evaluate the free queue zone.
-
-        session 引用计数不再单独维护：``block.num_session_refs`` 由
-        ``len(block.sessions)`` 实时派生（设计 §7.1 决策），调用方在
-        改完 ``block.sessions`` 后调本方法触发分区重评估；B 区驻留
-        完全由 sessions 非空决定（offload 不动 sessions，替代旧
-        ``is_offload_block`` / 双计数机制）。``ttl_expire_at`` 为 None
-        表示不覆盖现有 TTL。
-        """
+        """Apply TTL changes and re-evaluate block session metadata."""
         block_pool = self.kv_cache_manager.block_pool
         block = block_pool.blocks[block_id]
         if ttl_expire_at is not None:
@@ -874,16 +890,10 @@ class SessionAwareManager:
     ) -> None:
         """SAM 侧 HBM apply for offload（设计 §4.3，实现说明见 §8.7 决议）。
 
-        offload 不动 ``block.sessions`` / ``ref_cnt`` / ``ref_count``：
-        session 仍逻辑持有 block，只是数据下沉。block 何时真正释放回
-        free queue 仍由 vLLM 原生 ``block.ref_cnt`` 决定；由于
-        ``len(block.sessions) > 0``，block 在 free queue 中自然留在 B 区
-        （``is_offload_block`` 及其后的双计数方案均已由 sessions 集合
-        取代：B 区驻留完全由 sessions 非空派生，无独立标记位）。
-
-        因此 HBM 侧唯一动作是：若启用 ``_ENABLE_OFFLOAD_TTL_PROTECT``，
-        注册 offload TTL 保护（1h hash 维度免疫期）。offload TTL 与
-        ephemeral TTL 独立：前者保护 hash 维度，后者保护 block 维度。
+        解除当前 session 的 HBM block 引用，但保留 retained 引用以及
+        ``_session_hashes`` / ``_hash_state``。因此 block 回到 free queue 后
+        仍位于 B 区；当前引用数为 0 时进入 bucket 0，优先于其他 B 区 block
+        被淘汰。vLLM 原生 ``block.ref_cnt`` 不由本方法修改。
         """
         logger.info(
             "SAM: apply_offload_kvblock enter session=%s hbm_work=%d ttl_protect=%s",
@@ -892,6 +902,20 @@ class SessionAwareManager:
         if not hbm_work:
             logger.info("SAM: apply_offload_kvblock session=%s empty hbm_work, no-op", session_id)
             return
+        seen_block_ids: set[int] = set()
+        for _, block_ids in hbm_work:
+            for bid in block_ids:
+                if bid is None or bid in seen_block_ids:
+                    continue
+                seen_block_ids.add(bid)
+                block = self._get_block(bid)
+                if session_id not in block.sessions:
+                    continue
+                block.sessions.discard(session_id)
+                self._update_block_meta(
+                    bid,
+                    ttl_expire_at=0.0 if not block.sessions else None,
+                )
         if _ENABLE_OFFLOAD_TTL_PROTECT:
             self._ttl_manager.register(
                 block_infos=[],
@@ -1207,7 +1231,7 @@ class SessionController:
       ``execute_prefetch``           (session_id, block_hashes) -> int
       ``apply_offload_kvblock``      (session_id, hbm_work) -> None
       ``apply_evict_kvblock``        (session_id, work, is_session_op) -> list[BlockHash]
-          返回 freed_hashes（ref_count 归 0 的独占 hash），Controller 据此
+          返回 freed_hashes（当前和 offloaded 引用均清空的 hash），Controller 据此
           通知 SPM 删除远端数据。
     SSM-side:
       ``ssm_classify_offload``  (session_id, states) -> OffloadWork dict
@@ -1390,7 +1414,7 @@ class SessionController:
                     session_id, edit.block_start, edit.block_end)
 
                 if edit.type == "offload":
-                    # 2. SSM 分类 + 改 state（active-share 过滤 + 推进 offload_count）
+                    # 2. SSM 分类 + 改 state（减当前引用 + 推进 offload_count）
                     work = self._ssm_classify_offload(session_id, states)
                     # 3. Controller 分发：HBM work 给 SAM，远端 work 给 SPM
                     self._apply_offload_kvblock(session_id, work["hbm_work"])
@@ -1403,7 +1427,7 @@ class SessionController:
                     work = self._ssm_classify_evict(
                         session_id, states, is_session_op, expanded_start, expanded_end)
                     # 3. Controller 分发：SAM apply block+TTL；freed_hashes
-                    #    （独占 hash）通知 SPM 删远端
+                    #    （独占 hash）通知 SPM 清记账并删远端
                     freed_hashes = self._apply_evict_kvblock(
                         session_id,
                         work["hbm_only_work"] + work["hbm_and_remote_work"],
@@ -1411,14 +1435,13 @@ class SessionController:
                     )
                     if freed_hashes:
                         self._spm_notify(
-                            "session_blocks_removed",
+                            "session_evicted",
                             session_id=session_id,
                             block_hashes=freed_hashes,
                         )
-                        self._spm_notify("context_management_evict", block_hashes=freed_hashes)
-                    # 实际处理数 = 分类处理过的 state（含共享减 ref），
-                    # skipped 不计；独占释放数另见 freed_hashes
-                    actual_process_blocks = len(states) - len(work["skipped"])
+                    # 所有 state 都已处理（含共享减 ref）；独占释放数另见
+                    # freed_hashes。
+                    actual_process_blocks = len(states)
 
         return EditResponse(
             session_id=session_id,
@@ -1490,6 +1513,9 @@ class BlockHashState:
     - 2: sunk to bottom, reached the cap, cannot offload further (entering
       this phase triggers SPM notification to release remote data)
 
+    ``ref_sessions`` 是当前 HBM 引用，``offloaded_sessions`` 是 offload 后
+    仍保留的逻辑引用；两类引用都为空时才可删除全局 hash 状态和远端数据。
+
     ``block_ids_per_group``: index = group_id, value = 物理 block_id；
     None 表示该 group 还没有对应的物理 block（hash 未填满该 group 的
     block）。同一物理 block_id 可能被多个 BlockHashState 共享（group 的
@@ -1501,25 +1527,48 @@ class BlockHashState:
     block_hash: BlockHash
     ref_count: int = 0
     ref_sessions: set[str] = field(default_factory=set)
+    # Offload 已移除当前 HBM 引用，但这些 session 仍保留逻辑引用，
+    # 直到显式 evict 才允许删除共享 hash 表项和远端数据。
+    offloaded_sessions: set[str] = field(default_factory=set)
     offload_count: int = 0
     max_offload_count: int = 2
     # index = group_id, value = physical block_id (None = not materialized)
     block_ids_per_group: list[int | None] = field(default_factory=list)
 
     def add_ref(self, session_id: str) -> bool:
-        """Add a session reference. Returns whether offload_count was reset."""
+        """Add/reactivate an HBM reference; return whether HBM state was reset."""
+        if session_id in self.ref_sessions:
+            return False
         self.ref_count += 1
         self.ref_sessions.add(session_id)
+        self.offloaded_sessions.discard(session_id)
         if self.offload_count != 0:
             self.offload_count = 0
             return True  # was reset from offloaded state back to HBM
         return False  # already in HBM (offload_count == 0)
 
     def remove_ref(self, session_id: str) -> bool:
-        """Remove a session reference. Returns True when fully released (ref_count hit 0)."""
-        self.ref_count -= 1
+        """Consume one current or offloaded claim; return True when none remain."""
+        if session_id in self.ref_sessions:
+            self.ref_sessions.discard(session_id)
+            self.ref_count -= 1
+        else:
+            # offload 已减过当前引用，evict 这里只消费保留引用，不能重复减。
+            self.offloaded_sessions.discard(session_id)
+        return not self.has_session_refs
+
+    def offload_ref(self, session_id: str) -> bool:
+        """Move a current HBM reference to the retained offloaded set."""
+        if session_id not in self.ref_sessions:
+            return False
         self.ref_sessions.discard(session_id)
-        return self.ref_count == 0
+        self.ref_count -= 1
+        self.offloaded_sessions.add(session_id)
+        return True
+
+    @property
+    def has_session_refs(self) -> bool:
+        return bool(self.ref_sessions or self.offloaded_sessions)
 
     def offload_once(self) -> bool:
         """Advance one offload phase. Returns whether SPM must be notified
@@ -1535,15 +1584,6 @@ class BlockHashState:
             return False
         self.offload_count += 1
         return self.offload_count == self.max_offload_count
-
-    def is_shared_with_active_session(self, requesting_session: str, is_active_fn) -> bool:
-        """Check whether the hash is shared by another active session
-        (multi-session protection check).
-        """
-        if self.ref_count <= 1:
-            return False
-        other_sessions = self.ref_sessions - {requesting_session}
-        return any(is_active_fn(sid) for sid in other_sessions)
 
     def add_block_id(self, group_id: int, block_id: int) -> None:
         """Register the physical block holding this hash in ``group_id``.
@@ -1634,8 +1674,8 @@ class SessionLRU:
         """Return up to ``count`` inactive sessions, least-hash-count first.
 
         Ties on hash_count preserve LRU order (stable sort keeps older
-        entries first). ``blocked_session_ids`` excludes inactive sessions
-        already known to be fully protected by active-share checks.
+        entries first). ``blocked_session_ids`` excludes sessions that are
+        temporarily ineligible for eviction.
         """
         active = active_session_ids or set()
         blocked = blocked_session_ids or set()
@@ -1708,8 +1748,7 @@ class SessionStateManager:
         self._evict_low_watermark = int(max_sessions * min(max(evict_low_ratio, 0.0), 1.0))
         # <= 0 禁用强制淘汰（blocked session 保持永久屏蔽）。
         self._blocked_evict_timeout_s = blocked_evict_timeout_s
-        # _blocked_eviction_sessions的作用是当_try_evict_if_needed中驱逐时，被活跃共享挡住的session将会进入该字典
-        # (sid, ts)，后续相关hash变化移出
+        # 记录暂时不参与 LRU 驱逐的 session 及标记时间 (sid, ts)。
         self._blocked_eviction_sessions: dict[str, float] = {}
 
         self._apply_evict_remote_cache_fn = apply_evict_remote_cache_fn
@@ -1758,7 +1797,8 @@ class SessionStateManager:
         and rewrite the shared ``_session_hash_state[session_id]`` list.
 
         Diff strategy (only handle added/removed, leave common alone):
-          - removed (old - new): decrement ref_count; if 0, del _hash_state.
+          - removed (old - new): consume the current/offloaded claim; delete
+            _hash_state only when neither kind of reference remains.
           - added   (new - old): create state or add_ref (resets offload_count).
           - common  (old & new): untouched — avoids resetting offload_count
             of a long-held hash or triggering state delete-then-recreate.
@@ -1794,7 +1834,7 @@ class SessionStateManager:
             logger.debug("SSM: set_session_block_hashes [%s] no diff, common=%d", session_id, len(old_hashes))
 
         for state in removed:
-            # removed：仅 state 层减 ref / 归零删 entry（SSM 是 state 权威）。
+            # removed：消费当前或 offloaded 引用；两类引用都为空才删 entry。
             # block 侧旧引用不在此处理 —— 由 block 复用清理路径
             # （SAM.clear_block_session_refs）兜底收敛。
             if state.remove_ref(session_id):
@@ -1891,14 +1931,14 @@ class SessionStateManager:
 
         State attributes are updated here (SSM owns them): ``offload_count``
         is advanced via ``offload_once()`. ``block_ids_per_group`` 仅做快照
-        不清空 —— offload 不动 block.sessions，HBM 物理绑定仍然有效。
+        不清空 —— offload 保留物理绑定，供后续 evict 清理 retained 引用。
 
         Returns OffloadWork dict:
-          - ``hbm_work``:   [(state, block_ids_per_group_snapshot) for state in first_offload_states]
-                            offload_count 0→1, Controller → sam.apply_offload_kvblock
+          - ``hbm_work``:   [(state, block_ids_per_group_snapshot) for state with a current ref]
+                            Controller → sam.apply_offload_kvblock
           - ``remote_work``: [state.block_hash for state in second_offload_states]
                             offload_count 1→2, Controller → spm.on_context_management_offload
-          - ``skipped``:    [state for state in active_shared_or_max_reached]
+          - ``skipped``:    [state for state already at max with no current ref]
                             no change
         """
         logger.debug(
@@ -1910,24 +1950,21 @@ class SessionStateManager:
         skipped: list[BlockHashState] = []
         skip_reasons: dict[str, int] = {}
         for state in states:
-            if state.is_shared_with_active_session(session_id, self._is_session_active):
-                skipped.append(state)
-                skip_reasons["active_share"] = skip_reasons.get("active_share", 0) + 1
-                continue
-            if state.offload_count >= state.max_offload_count:
-                skipped.append(state)
-                skip_reasons["max_reached"] = skip_reasons.get("max_reached", 0) + 1
-                continue
+            max_reached = state.offload_count >= state.max_offload_count
             reached_bottom = state.offload_once()
-            # 仅快照、不清空 block_ids_per_group：offload 不动 block.sessions
-            # （session 仍逻辑持有 block，HBM 物理绑定仍然有效），后续 evict
-            # 仍需通过绑定定位 block 清理引用。apply_offload_kvblock 只消费
-            # hash（TTL 保护注册），不依赖 block 快照。
+            removed_current_ref = state.offload_ref(session_id)
+            # 仅快照、不清空 block_ids_per_group：offload 后当前引用移至
+            # offloaded_sessions，后续 evict 仍需通过绑定定位 block。
             block_ids_snapshot = state.snapshot_block_ids()
+            # HBM 引用清理由本次是否实际移除当前 session 引用决定；
+            # 远端 offload 由阶段推进决定。共享 hash 上两者可能同时发生。
+            if removed_current_ref:
+                hbm_work.append((state, block_ids_snapshot))
             if reached_bottom:
                 remote_work.append(state.block_hash)
-            else:
-                hbm_work.append((state, block_ids_snapshot))
+            if max_reached and not removed_current_ref:
+                skipped.append(state)
+                skip_reasons["max_reached"] = skip_reasons.get("max_reached", 0) + 1
 
         logger.info("SSM: classify_offload_work [%s] hbm=%d remote=%d skipped=%d",
                      session_id, len(hbm_work), len(remote_work), len(skipped))
@@ -1947,12 +1984,11 @@ class SessionStateManager:
         is_session_op: bool | None = None,
         start: int | None = None,
         end: int | None = None,
-        force: bool = False,
     ) -> dict[str, list[tuple[BlockHashState, list[int | None]]]]:
         logger.debug(
             "SSM: classify_evict_work enter [%s] states=%d is_session_op=%s range=[%s,%s) "
-            "force=%s session_hash_len=%d active_sessions=%s",
-            session_id, len(states), is_session_op, start, end, force,
+            "session_hash_len=%d active_sessions=%s",
+            session_id, len(states), is_session_op, start, end,
             len(self._session_hash_state.get(session_id, [])),
             self._active_session_ids,
         )
@@ -1960,14 +1996,12 @@ class SessionStateManager:
 
         Returns EvictWork dict:
           - ``hbm_only_work``:      [(state, block_ids_per_group) for state in still_shared_states]
-                                    ref_sessions 还有其他 session（非 active）, 仅减 ref (state 保留)
+                                    当前或 offloaded session 仍持有，保留 state
           - ``hbm_and_remote_work``: [(state, block_ids_per_group) for state in exclusive_states]
-                                    ref_sessions 只剩当前 sid, SSM 已删 state entry
-          - ``skipped``:            [state for state in active_share_protected]
-                                    no change (force=True 时无 skipped：
-                                    active-share 保护被跳过，被保护的 hash
-                                    按普通共享 hash 处理 —— 仅减本 session
-                                    引用，数据仍由活跃 session 持有)
+                                    所有引用均已解除，SSM 已删 state entry
+
+        所有 state 都解除当前 session 的引用。即使 hash 仍被其他活跃
+        session 共享，也只保留共享数据，不保留当前 session 的引用。
           Each work entry is ``(state, block_ids_snapshot)`` — snapshot
           taken before the block list is cleared, so callers can still
           locate the concrete HBM blocks to release.
@@ -1980,66 +2014,42 @@ class SessionStateManager:
         """
         hbm_only_work: list[tuple[BlockHashState, list[int | None]]] = []
         hbm_and_remote_work: list[tuple[BlockHashState, list[int | None]]] = []
-        skipped: list[BlockHashState] = []
         for state in states:
-            if not force and state.is_shared_with_active_session(
-                session_id, self._is_session_active
-            ):
-                skipped.append(state)
-                continue
             # 注意：这里不清空 _blocked_eviction_sessions。
-            state.ref_sessions.discard(session_id)
-            state.ref_count = max(0, state.ref_count - 1)
+            fully_released = state.remove_ref(session_id)
             block_ids_snapshot = state.snapshot_block_ids()
-            if state.ref_count == 0:
-                # 独占 hash：state 即将删除，绑定一并清空
+            if fully_released:
+                # 当前引用和 offloaded 保留引用均不存在，才能删除全局状态。
                 state.clear_block_ids()
-                del self._hash_state[state.block_hash]
+                self._hash_state.pop(state.block_hash, None)
                 hbm_and_remote_work.append((state, block_ids_snapshot))
             else:
-                # 共享 hash：保留 block_ids_per_group 绑定 —— block 仍被
-                # 其他 session 持有，最后一个 session 驱逐时（ref 归 0）
-                # SAM 仍需通过绑定定位 block 清理引用
+                # 共享 hash：保留 block_ids_per_group 绑定，最后一个当前或
+                # offloaded session 驱逐时 SAM 仍需定位 block 清理引用。
                 hbm_only_work.append((state, block_ids_snapshot))
 
-        # SSM bookkeeping on _session_hash_state + LRU.
-        # skipped（active-share 保护）的 state 保留在 session 列表中：
-        # 其 ref_count/ref_sessions 未变（sid 仍引用该 hash），若从列表
-        # 摘除会导致该引用永不释放（ref 永不归 0 的僵尸条目）。
-        skipped_ids = {id(s) for s in skipped}
+        # SSM bookkeeping on _session_hash_state + LRU：所有传入 state
+        # 均已解除当前 session 引用，因此同步从 session 列表中移除。
         if is_session_op is None:
             session_states = self._session_hash_state.get(session_id, [])
             is_session_op = len(states) >= len(session_states)
         if is_session_op:
-            if skipped_ids:
-                # 部分 state 被 active-share 保护：仅移除非 skipped 的，
-                # session 仍持有这些 hash（后续可重试 evict）
-                remaining_states = [s for s in states if id(s) in skipped_ids]
-                self._session_hash_state[session_id] = remaining_states
-                self._lru.touch(session_id)
-                self._lru.set_hash_count(session_id, len(remaining_states))
-            else:
-                # session evict: pop 整条 + 清 LRU 条目
-                self._session_hash_state.pop(session_id, None)
-                self._lru.remove(session_id)
+            self._session_hash_state.pop(session_id, None)
+            self._lru.remove(session_id)
         elif start is not None and end is not None:
-            # range evict: 按 SAM 返回的扩展区间 [start, end) 切片剔除
-            # （排除 skipped），保证 trim 范围与物理 block 边界对齐
+            # range evict: 按 SAM 返回的扩展区间 [start, end) 切片剔除，
+            # 保证 trim 范围与物理 block 边界对齐。
             old = self._session_hash_state.get(session_id)
             if old is not None:
-                self._session_hash_state[session_id] = (
-                    old[:start]
-                    + [s for s in old[start:end] if id(s) in skipped_ids]
-                    + old[end:]
-                )
+                self._session_hash_state[session_id] = old[:start] + old[end:]
             remaining = self._session_hash_state.get(session_id)
             if remaining:
                 self._lru.touch(session_id)
                 self._lru.set_hash_count(session_id, len(remaining))
         else:
-            # 防御路径（未传区间）：用 block_hash 集合做差集（排除
-            # skipped），避免残留已被 del _hash_state 的僵尸引用。
-            evicted_hashes = {s.block_hash for s in states if id(s) not in skipped_ids}
+            # 防御路径（未传区间）：用 block_hash 集合做差集，避免残留
+            # 已被 del _hash_state 的僵尸引用。
+            evicted_hashes = {s.block_hash for s in states}
             old = self._session_hash_state.get(session_id)
             if old is not None:
                 self._session_hash_state[session_id] = [
@@ -2050,9 +2060,9 @@ class SessionStateManager:
                 self._lru.touch(session_id)
                 self._lru.set_hash_count(session_id, len(remaining))
 
-        logger.info("SSM: classify_evict_work [%s] hbm_only=%d hbm_and_remote=%d skipped=%d (is_session=%s force=%s)",
-                     session_id, len(hbm_only_work), len(hbm_and_remote_work), len(skipped), is_session_op, force)
-        return {"hbm_only_work": hbm_only_work, "hbm_and_remote_work": hbm_and_remote_work, "skipped": skipped}
+        logger.info("SSM: classify_evict_work [%s] hbm_only=%d hbm_and_remote=%d (is_session=%s)",
+                     session_id, len(hbm_only_work), len(hbm_and_remote_work), is_session_op)
+        return {"hbm_only_work": hbm_only_work, "hbm_and_remote_work": hbm_and_remote_work}
 
     # ════════════════════════════════════════════════════════════════
     # Prefetch — SPM 完成后调 SSM 复位 offload_count
@@ -2061,7 +2071,7 @@ class SessionStateManager:
     def process_prefetch_hashes(
         self, session_id: str, block_hashes: list[BlockHash],
     ) -> None:
-        """Reset offload_count of the input hashes back to 0 (HBM)."""
+        """Restore prefetched hashes and reactivate their offloaded refs."""
         logger.debug(
             "SSM: process_prefetch_hashes enter [%s] block_hashes=%d hash_state_size=%d lru_managed=%s",
             session_id, len(block_hashes), len(self._hash_state),
@@ -2080,6 +2090,8 @@ class SessionStateManager:
             if state.offload_count != 0:
                 state.offload_count = 0
                 reset_count += 1
+            if session_id in state.offloaded_sessions:
+                state.add_ref(session_id)
         logger.info("SSM: process_prefetch_hashes [%s] reset %d / %d hashes to HBM",
                      session_id, reset_count, len(block_hashes))
         if not_found_count:
@@ -2100,13 +2112,10 @@ class SessionStateManager:
         Expired blocked sessions are force-evicted UP FRONT by
         ``_force_evict_expired`` (they have already waited a full timeout
         period), then the normal loop evicts non-blocked inactive sessions
-        down to the low watermark.  A session whose eviction is a complete
-        no-op (every hash active-share protected) is stamped in
-        ``_blocked_eviction_sessions`` and skipped until it expires; force
-        eviction decrements refs normally, so hashes still shared with
-        active sessions survive (data intact) and the blocked session only
-        drops its bookkeeping claims.  Set the timeout <= 0 to disable
-        force eviction (blocked sessions stay shielded forever).
+        down to the low watermark. Eviction always drops the selected
+        session's references; hashes shared with other sessions remain
+        available to those sessions. Set the timeout <= 0 to disable force
+        eviction of sessions already in the blocked set.
         """
         if not self._lru.is_full():
             logger.debug("SSM: _try_evict_if_needed LRU not full (lru=%d max=%d), no-op",
@@ -2131,8 +2140,7 @@ class SessionStateManager:
         for sid, ts in list(self._blocked_eviction_sessions.items()):
             if not self._lru.is_managed(sid):
                 self._blocked_eviction_sessions.pop(sid, None)
-            elif (self._blocked_evict_timeout_s > 0
-                  and now - ts >= self._blocked_evict_timeout_s):
+            elif 0 < self._blocked_evict_timeout_s <= now - ts:
                 force_all.add(sid)
             else:
                 blocked_active.add(sid)
@@ -2170,33 +2178,16 @@ class SessionStateManager:
             logger.info("SSM: _try_evict_if_needed above low watermark (%d > %d, max=%d), evicting [%s] force=%s",
                          len(self._lru), self._evict_low_watermark, self._lru.max_sessions, sid, False)
 
-            evict_work = self._evict_one_session(sid, force=False)
-            if evict_work is None:
+            if self._evict_one_session(sid, force=False) is None:
                 # 空 session 残留清理（在 _evict_one_session 内完成）
                 continue
-
-            # 全部 skipped 且零进展（states 非空时每个 state 必落在三个
-            # 桶之一，无进展即全部 skipped）→ 盖章，超时后由
-            # _force_evict_expired 强制淘汰。
-            progressed = bool(evict_work["hbm_only_work"]
-                              or evict_work["hbm_and_remote_work"])
-            if not progressed and evict_work.get("skipped"):
-                # Do not retry this candidate on every scheduler step.
-                # Record the block time; the entry expires after
-                # _blocked_evict_timeout_s and is then force-evicted.
-                # The marker is invalidated only when the blocked session
-                # itself re-activates (mark_session_active).
-                self._blocked_eviction_sessions[sid] = time.monotonic()
-                # 本轮新盖章的不再参与本 pass 后续选择（避免重复尝试）
-                excluded_blocked.add(sid)
 
     def _force_evict_expired(self, force_candidates: set[str]) -> None:
         """超时强制淘汰：pass 开始时先把已过期 blocked session 整出 LRU。
 
-        仅在水线之上执行；force 驱逐跳过 active-share 保护判定，被保护
-        hash 按普通共享 hash 仅减引用（数据由活跃 session 继续持有），
-        独占 hash 正常释放并通知 SPM。每轮选 hash 数最少的（与常规策略
-        一致），直到低水位或候选耗尽。
+        仅在水线之上执行；共享 hash 仅减当前 session 引用（数据由其他
+        session 继续持有），独占 hash 正常释放并通知 SPM。每轮选 hash
+        数最少的（与常规策略一致），直到低水位或候选耗尽。
         """
         while len(self._lru) > self._evict_low_watermark and force_candidates:
             sid = min(force_candidates, key=lambda s: self._lru.hash_count(s))
@@ -2209,8 +2200,8 @@ class SessionStateManager:
         """驱逐单个 session：slice states → classify+mutate → SAM apply → SPM。
 
         返回 evict_work；session 无 states（空列表残留）时完成清理并返回
-        None（未执行 classify）。force=True 时顺带销黑名单章（session 已
-        整出 LRU）；force=False 的盖章由调用方根据返回的 evict_work 决定。
+        None（未执行 classify）。force=True 时顺带清除已有的黑名单标记
+        （session 已整出 LRU）。
         """
         # 1. slice states (whole session)
         states = self._session_hash_state.get(sid, [])
@@ -2224,9 +2215,9 @@ class SessionStateManager:
 
         # 2. classify + mutate state (pop _session_hash_state + remove LRU inside)
         #    LRU 驱逐是 session-evict 的特例（SSM 触发，无 Controller 介入），
-        #    显式传 is_session_op=True。force=True 时跳过 active-share 保护：
-        #    被保护 hash 按普通共享 hash 仅减引用（数据由活跃 session 继续持有）。
-        evict_work = self.classify_evict_work(sid, states, is_session_op=True, force=force)
+        #    显式传 is_session_op=True。共享 hash 仅减当前 session 引用，
+        #    数据由其他 session（包括活跃 session）继续持有。
+        evict_work = self.classify_evict_work(sid, states, is_session_op=True)
         hbm_only_work = evict_work["hbm_only_work"]
         hbm_and_remote_work = evict_work["hbm_and_remote_work"]
         if force:
@@ -2246,9 +2237,9 @@ class SessionStateManager:
 
         logger.debug(
             "SSM: _try_evict_if_needed [%s] done — states=%d hbm_only=%d "
-            "hbm_and_remote=%d skipped=%d freed_hashes=%d force=%s (spm_notified=%s)",
+            "hbm_and_remote=%d freed_hashes=%d force=%s (spm_notified=%s)",
             sid, len(states), len(hbm_only_work), len(hbm_and_remote_work),
-            len(evict_work.get("skipped", [])), len(freed_hashes), force,
+            len(freed_hashes), force,
             bool(freed_hashes) and self._apply_evict_remote_cache_fn is not None,
         )
         return evict_work
