@@ -427,6 +427,14 @@ class SessionAwarePoolingManager(SessionEventListener):
         while cur_ext > 0:
             deg_block_num = int(cur_ext / hash_block_size)
             deg_hashes = local_hit_block_hashes + ext_block_hashes[:deg_block_num]
+            required_tokens = cur_ext + local_computed_tokens
+            matched_tokens = self._lookup_remote_cache(
+                block_hashes=deg_hashes,
+                token_len=len(deg_hashes) * hash_block_size,
+            )
+            if matched_tokens < required_tokens:
+                cur_ext -= chunk
+                continue
             req = self._build_prefetch_req(
                 prefetch_req, cur_ext + local_computed_tokens, deg_hashes)
             blocks = self._try_allocate(req, cur_ext, local_computed_tokens, local_blocks)
@@ -438,7 +446,7 @@ class SessionAwarePoolingManager(SessionEventListener):
                 return cur_ext, deg_hashes, req, blocks
             cur_ext -= chunk
         logger.warning(
-            f"PREFETCH abort session={prefetch_req.session_id} reason=no_capacity"
+            f"PREFETCH abort session={prefetch_req.session_id} reason=no_capacity_or_no_remote_hit"
         )
         return 0, [], None, None
 
